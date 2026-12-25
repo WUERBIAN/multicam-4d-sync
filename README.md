@@ -359,3 +359,6 @@ Xcode 只有 macOS 版，Windows 上装不了。没有 Mac 时走这条路：
 - 构建失败先看 Actions 日志；`Verify Info.plist keys` 这一步会把最终打进包里的权限键打印出来，可用来确认配置生效
 - 若报签名错误，确认 workflow 里的 `CODE_SIGNING_ALLOWED=NO` 生效（云端只做编译，不签名）
 - 若报 `No scheme named MultiCamSync`，说明 `project.yml` 没被 XcodeGen 正确读取，检查 `ios_app` 目录下是否只有一份 `project.yml`
+- **构建秒变 Cancelled（只跑 1~2 秒）**：`runs-on` 用了已下线的镜像标签。`macos-14` 已于 2026-11-02 退役，现在用 `macos-15`（或 `macos-latest` = macOS 26）
+- 若报 `invalid value '5.9' in '-swift-version 5.9'`：`SWIFT_VERSION` 只能填 `4.0 / 4.2 / 5.0 / 6.0`，本项目固定用 `5.0`（Swift 5 语言模式，避开 Swift 6 严格并发检查）
+- 若报 iOS 部署目标告警：Xcode 26 起最低只支持 15.6，`project.yml` 里已改为 `15.6`

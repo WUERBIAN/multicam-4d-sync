@@ -7,12 +7,16 @@ name: MultiCamSync
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "15.0"
+    # 15.6：Xcode 26 起支持的最低部署目标就是 15.6，写 15.0 会被告警并强制抬升。
+    # 仍属 iOS 15 系列，iPhone X（最高可升 16.7）可正常安装。
+    iOS: "15.6"
   createIntermediateGroups: true
 
 settings:
   base:
-    SWIFT_VERSION: "5.9"
+    # 用 5.0（Swift 5 语言模式）：Xcode 只认 4.0 / 4.2 / 5.0 / 6.0 这几个值，
+    # 写 5.9 会直接报 invalid value；5.0 也能避开 Swift 6 严格并发检查导致的编译错误。
+    SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"          # iPhone + iPad
     # 云端编译只产出未签名 App，签名交给 Sideloadly / AltStore 用你的 Apple ID 完成
     CODE_SIGN_STYLE: Manual

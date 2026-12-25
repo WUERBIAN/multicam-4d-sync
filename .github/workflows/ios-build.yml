@@ -11,7 +11,9 @@ on:
 jobs:
   build:
     name: Build unsigned ipa
-    runs-on: macos-14
+    # 注意：macos-14 镜像已于 2026-11-02 下线，用它会被立刻 Cancelled。
+    # 目前可用的 arm64 标签：macos-15、macos-latest(=macos-26)
+    runs-on: macos-15
     timeout-minutes: 30
 
     steps:

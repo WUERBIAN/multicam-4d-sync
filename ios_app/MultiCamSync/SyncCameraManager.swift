@@ -10,6 +10,7 @@
 //
 
 import AVFoundation
+import Combine
 import Foundation
 import QuartzCore
 import UIKit
@@ -18,7 +19,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
 
     // MARK: - 对外状态（UI 绑定）
 
-    enum ConnectionState {
+    enum ConnectionState: Equatable {
         case disconnected, connecting, connected, failed
     }
 
