@@ -47,7 +47,18 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             clean build 2>&1 | tee build.log || BUILD_FAILED=1
 
+          # 把失败原因转成 annotation：注解在未登录的公开页面也能看到，
+          # 这样不登录就能定位编译错误（完整日志需要登录才可见）。
           if [ -n "$BUILD_FAILED" ]; then
+            ERRORS=$(grep -E "error:" build.log | head -25)
+            if [ -n "$ERRORS" ]; then
+              while IFS= read -r line; do
+                echo "::error::$line"
+              done <<< "$ERRORS"
+            else
+              echo "::error::xcodebuild 失败，日志末尾：$(tail -n 5 build.log | tr '\n' ' ')"
+            fi
+
             {
               echo "## ❌ 编译失败"
               echo ""
@@ -58,7 +69,7 @@ jobs:
               echo ""
               echo "### 日志末尾"
               echo '```'
-              tail -n 60 build.log
+              tail -n 40 build.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
@@ -67,7 +78,7 @@ jobs:
           {
             echo "## ✅ 编译成功"
             echo '```'
-            grep -cE "warning:" build.log | xargs -I{} echo "警告数: {}"
+            echo "警告数: $(grep -cE 'warning:' build.log || true)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
