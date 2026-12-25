@@ -499,7 +499,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
             self.sendStatus(state: "recording")
 
             // 到时长自动停止
-            sessionQueue.asyncAfter(deadline: .now() + durationSec) {
+            self.sessionQueue.asyncAfter(deadline: .now() + durationSec) {
                 if self.movieOutput.isRecording {
                     self.movieOutput.stopRecording()
                 }

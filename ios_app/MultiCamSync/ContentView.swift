@@ -21,7 +21,7 @@ struct CameraPreviewView: UIViewRepresentable {
         // 连接在 session 配置完成后才可用，稍等一下再设置方向
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             if let conn = view.videoPreviewLayer.connection {
-                onReady(conn)
+                self.onReady(conn)
             }
         }
         return view
