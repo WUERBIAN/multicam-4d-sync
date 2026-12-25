@@ -1,0 +1,11 @@
+# XcodeGen 生成物（不要提交）
+ios_app/MultiCamSync.xcodeproj/
+ios_app/Info.plist
+ios_app/build/
+*.ipa
+
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

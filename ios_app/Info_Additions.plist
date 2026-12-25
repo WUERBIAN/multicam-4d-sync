@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Info_Additions.plist
+  ==================================================================
+  这不是一份完整的 Info.plist，而是「需要合并进 Xcode 工程 Info.plist 的字段清单」。
+  用法：Xcode → 选中工程 → TARGETS → MultiCamSync → Info 选项卡，
+        逐条添加下面的键（类型要与注释一致），或者右键 Info.plist → Open As → Source Code，
+        把 dict 里的内容拷进你的 Info.plist 的顶层 dict 中。
+
+  必填（缺一个都会出问题）：
+    NSCameraUsageDescription        相机权限，没有会在启动时崩溃
+    NSMicrophoneUsageDescription    麦克风权限（录制拍板声参考）
+    NSLocalNetworkUsageDescription  本地网络权限，必须！否则 iOS 会拦截局域网 WebSocket 连接
+    UIFileSharingEnabled            开启后可用数据线在访达 / iTunes 里直接拷出 Documents 下的 MP4
+
+  建议：
+    UISupportedInterfaceOrientations  只保留横屏，与相机锁定的 landscapeRight 一致，预览不会歪
+    LSSupportsOpeningDocumentsInPlace 允许在「文件」App 内直接打开/管理录制文件
+-->
+<plist version="1.0">
+<dict>
+    <!-- ================= 权限说明（必填） ================= -->
+    <key>NSCameraUsageDescription</key>
+    <string>用于多机位同步拍摄，需要访问相机以采集视频。</string>
+
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于在录制视频时同步采集拍板声，作为后期音画对齐参考。</string>
+
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于与同一局域网内的 PC 主控台建立 WebSocket 连接，以完成时钟同步与同步开拍指令接收。</string>
+
+    <!-- ================= 文件共享（必填） ================= -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+
+    <!-- ================= 界面方向（建议） ================= -->
+    <!-- 相机输出锁定为 landscapeRight，App 也限制为横屏，保证预览与成片一致 -->
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+    </array>
+
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+    </array>
+
+    <!-- 用 iPad 试拍时建议加上：只支持横屏的 iPad App 需要声明全屏，
+         否则 Xcode 会提示 iPad 需要支持全部方向（本地真机调试不加也能跑） -->
+    <key>UIRequiresFullScreen</key>
+    <true/>
+
+    <!-- ================= 部署要求（建议） ================= -->
+    <key>UIRequiredDeviceCapabilities</key>
+    <array>
+        <string>arm64</string>
+    </array>
+</dict>
+</plist>

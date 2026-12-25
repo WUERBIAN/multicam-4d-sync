@@ -1,0 +1,70 @@
+# XcodeGen 工程描述文件
+# 用法（macOS / GitHub Actions）：cd ios_app && xcodegen generate
+# 会生成 MultiCamSync.xcodeproj 和 Info.plist，无需手动在 Xcode 里新建工程。
+
+name: MultiCamSync
+
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"          # iPhone + iPad
+    # 云端编译只产出未签名 App，签名交给 Sideloadly / AltStore 用你的 Apple ID 完成
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+
+targets:
+  MultiCamSync:
+    type: application
+    platform: iOS
+    sources:
+      - path: MultiCamSync                 # 目录下 3 个 Swift 文件全部纳入
+
+    # 由 XcodeGen 自动生成 Info.plist（放在 ios_app 根目录，不进资源包）
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: MultiCamSync
+
+        # iOS 14+ 必须有启动屏声明，否则界面会被系统按旧尺寸缩放
+        UILaunchScreen: {}
+
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+
+        # 只允许横屏：与相机锁定的 landscapeRight 一致
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+
+        # iPad 只支持横屏时需要声明全屏
+        UIRequiresFullScreen: true
+
+        # 数据线导出 Documents 下的 MP4
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+
+        # 权限说明：缺任意一个都会出问题
+        NSCameraUsageDescription: 用于多机位同步拍摄，需要访问相机以采集视频。
+        NSMicrophoneUsageDescription: 用于在录制视频时同步采集拍板声，作为后期音画对齐参考。
+        NSLocalNetworkUsageDescription: 用于与同一局域网内的 PC 主控台建立连接，以完成时钟同步与同步开拍指令接收。
+
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.MultiCamSync
+
+schemes:
+  MultiCamSync:
+    build:
+      targets:
+        MultiCamSync: all

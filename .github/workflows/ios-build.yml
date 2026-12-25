@@ -1,0 +1,69 @@
+name: Build iOS ipa
+
+on:
+  workflow_dispatch:                       # 可在 GitHub 页面手动触发
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "ios_app/**"
+      - ".github/workflows/ios-build.yml"
+
+jobs:
+  build:
+    name: Build unsigned ipa
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios_app
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        working-directory: ios_app
+        run: |
+          xcodebuild \
+            -project MultiCamSync.xcodeproj \
+            -scheme MultiCamSync \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Verify Info.plist keys
+        working-directory: ios_app
+        run: |
+          APP="build/Build/Products/Release-iphoneos/MultiCamSync.app"
+          test -d "$APP"
+          echo "--- 关键权限键检查 ---"
+          plutil -p "$APP/Info.plist" | grep -E "UsageDescription|FileSharing|FullScreen|InterfaceOrientations"
+
+      - name: Package ipa
+        working-directory: ios_app
+        run: |
+          rm -rf Payload MultiCamSync-unsigned.ipa
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/MultiCamSync.app" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload MultiCamSync-unsigned.ipa
+          ls -lh MultiCamSync-unsigned.ipa
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiCamSync-unsigned-ipa
+          path: ios_app/MultiCamSync-unsigned.ipa
+          if-no-files-found: error

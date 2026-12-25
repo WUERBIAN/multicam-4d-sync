@@ -1,0 +1,4 @@
+# PC 主控台依赖
+# 安装：pip install -r requirements.txt
+websockets>=12.0
+aiohttp>=3.9.0

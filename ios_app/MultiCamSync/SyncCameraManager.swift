@@ -1,0 +1,594 @@
+//
+//  SyncCameraManager.swift
+//  MultiCamSync
+//
+//  多机位软件同步采集 —— iOS 相机端核心：
+//    · AVFoundation 相机管线（1080p@120fps 恒定帧率、关闭防抖、锁定方向）
+//    · AE / AF / AWB 一键锁定
+//    · URLSessionWebSocketTask 连接 PC 主控台
+//    · 简化 NTP 对时（Ping-Pong）+ 预约时间戳触发录制
+//
+
+import AVFoundation
+import Foundation
+import QuartzCore
+import UIKit
+
+final class SyncCameraManager: NSObject, ObservableObject {
+
+    // MARK: - 对外状态（UI 绑定）
+
+    enum ConnectionState {
+        case disconnected, connecting, connected, failed
+    }
+
+    @Published private(set) var connectionState: ConnectionState = .disconnected
+    @Published private(set) var statusText: String = "未连接"
+    /// 实时测得的输出帧率（由视频数据流统计，约每秒更新一次）
+    @Published private(set) var currentFPS: Double = 0
+    /// 相机管线锁定的目标帧率（120 或 60）
+    @Published private(set) var configuredFPS: Double = 0
+    @Published private(set) var isLocked: Bool = false
+    @Published private(set) var isRecording: Bool = false
+    /// 开拍倒计时（秒，向上取整）
+    @Published private(set) var countdown: Int = 0
+    /// 录制剩余秒数
+    @Published private(set) var remainingRecordSec: Double = 0
+    @Published private(set) var lastSavedFile: String = ""
+    @Published private(set) var offsetMs: Double = 0
+    @Published private(set) var rttMs: Double = 0
+    @Published private(set) var errorMessage: String = ""
+
+    // MARK: - 相机管线
+
+    let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "multicam.session")
+    private let videoDataQueue = DispatchQueue(label: "multicam.videodata", qos: .userInitiated)
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private let videoDataOutput = AVCaptureVideoDataOutput()
+    private var activeDevice: AVCaptureDevice?
+    private var isConfigured = false
+
+    // 帧率统计（由 videoDataQueue 串行访问）
+    private var frameCount = 0
+    private var lastFpsStamp = CACurrentMediaTime()
+
+    // 录制剩余时长显示
+    private var recordStartStamp = CACurrentMediaTime()
+    private var recordDurationSec: Double = 0
+    private var recordTickTimer: Timer?
+
+    // MARK: - 连接
+
+    /// 机位 ID，由 UI 写入（@AppStorage 持久化）
+    var deviceID: String = "cam1"
+    private var urlSession: URLSession?
+    private var task: URLSessionWebSocketTask?
+    private var heartbeatTimer: Timer?
+
+    // MARK: - 本地毫秒时钟（防跳变）
+
+    /// App 启动时计算一次：把单调时钟 CACurrentMediaTime 对齐到 Unix epoch 毫秒。
+    /// 之后只使用单调时钟递推，系统在后台校时 / 手动改时间都不会让本机时钟跳变。
+    private let bootEpochOffsetMs: Double
+
+    override init() {
+        let wallMs = Date().timeIntervalSince1970 * 1000.0
+        let monoMs = CACurrentMediaTime() * 1000.0
+        self.bootEpochOffsetMs = wallMs - monoMs
+        super.init()
+    }
+
+    /// 本地毫秒时间（Unix epoch 毫秒口径，与 PC 端 time.time()*1000 对应）
+    func localNowMs() -> Double {
+        return CACurrentMediaTime() * 1000.0 + bootEpochOffsetMs
+    }
+
+    // MARK: - 相机配置
+
+    func configureSession() {
+        // 防息屏：长时间拍摄不灭屏
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            sessionQueue.async { self.setupPipeline() }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                if granted {
+                    self.sessionQueue.async { self.setupPipeline() }
+                } else {
+                    self.report("未授予相机权限")
+                }
+            }
+        default:
+            report("请在「设置 → 隐私 → 相机」中允许本 App 访问相机")
+        }
+    }
+
+    private func setupPipeline() {
+        guard !isConfigured else { return }
+
+        session.beginConfiguration()
+        // .inputPriority：允许我们自行指定 activeFormat（高帧率必须用这个预设）
+        session.sessionPreset = .inputPriority
+
+        // ---- 视频输入 ----
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            session.commitConfiguration()
+            report("找不到后置摄像头")
+            return
+        }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else {
+                session.commitConfiguration()
+                report("无法添加相机输入")
+                return
+            }
+            session.addInput(input)
+            activeDevice = device
+        } catch {
+            session.commitConfiguration()
+            report("相机输入创建失败：\(error.localizedDescription)")
+            return
+        }
+
+        // ---- 音频输入（拍板声参考，可选）----
+        if let mic = AVCaptureDevice.default(for: .audio),
+           let micInput = try? AVCaptureDeviceInput(device: mic),
+           session.canAddInput(micInput) {
+            session.addInput(micInput)
+        }
+
+        // ---- 录像输出 ----
+        guard session.canAddOutput(movieOutput) else {
+            session.commitConfiguration()
+            report("无法添加录像输出")
+            return
+        }
+        session.addOutput(movieOutput)
+        movieOutput.maxRecordedDuration = CMTime(seconds: 35, preferredTimescale: 600)
+
+        // ---- 视频数据输出：仅用于统计实时帧率，帧直接丢弃 ----
+        videoDataOutput.alwaysDiscardsLateVideoFrames = true
+        videoDataOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        ]
+        videoDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
+        if session.canAddOutput(videoDataOutput) {
+            session.addOutput(videoDataOutput)
+        }
+
+        session.commitConfiguration()
+
+        // 连接属性：关闭防抖 + 锁定 landscapeRight
+        if let conn = movieOutput.connection(with: .video) { configureConnection(conn) }
+        if let conn = videoDataOutput.connection(with: .video) { configureConnection(conn) }
+
+        // 帧率与分辨率：优先 1920x1080@120fps，否则降级 1080p@60fps
+        applyBestFormat(device)
+
+        isConfigured = true
+        session.startRunning()
+    }
+
+    private func configureConnection(_ conn: AVCaptureConnection) {
+        // 关闭防抖：防抖会逐帧裁切/形变画面，破坏相机内参一致性
+        if conn.isVideoStabilizationSupported {
+            conn.preferredVideoStabilizationMode = .off
+        }
+        applyLandscapeRight(conn)
+    }
+
+    /// 锁定输出方向为 landscapeRight（横屏，Home 键在右侧）。
+    /// iOS 17 起 videoOrientation 被 videoRotationAngle 取代，后置相机 90° 等价 landscapeRight。
+    private func applyLandscapeRight(_ conn: AVCaptureConnection) {
+        if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(90) {
+            conn.videoRotationAngle = 90
+        } else {
+            conn.videoOrientation = .landscapeRight
+        }
+    }
+
+    /// 供预览层使用：让预览与成片方向一致
+    func applyLandscapeRightToPreview(_ conn: AVCaptureConnection) {
+        applyLandscapeRight(conn)
+    }
+
+    private func maxFrameRate(of format: AVCaptureDevice.Format) -> Double {
+        return format.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
+    }
+
+    /// 选取 1920x1080 格式：优先能跑 120fps 的，其次 60fps，最后兜底取帧率最高者
+    private func selectFormat(_ device: AVCaptureDevice) -> (AVCaptureDevice.Format, Double)? {
+        let candidates = device.formats.filter { fmt in
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            return dims.width == 1920 && dims.height == 1080
+        }
+
+        for target in [120.0, 60.0] {
+            let usable = candidates.filter { fmt in
+                fmt.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= target && target <= $0.maxFrameRate }
+            }
+            if let best = usable.min(by: { a, b in
+                abs(maxFrameRate(of: a) - target) < abs(maxFrameRate(of: b) - target)
+            }) {
+                return (best, target)
+            }
+        }
+
+        if let fallback = candidates.max(by: { maxFrameRate(of: $0) < maxFrameRate(of: $1) }) {
+            return (fallback, maxFrameRate(of: fallback))
+        }
+        return nil
+    }
+
+    private func applyBestFormat(_ device: AVCaptureDevice) {
+        guard let (format, fps) = selectFormat(device) else {
+            report("该机型不支持 1920x1080 格式")
+            return
+        }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            // 锁死最小/最大帧时长 → 恒定帧率（CFR），避免可变帧率导致后期不同步
+            let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.unlockForConfiguration()
+            DispatchQueue.main.async { self.configuredFPS = fps }
+        } catch {
+            report("设置高帧率失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - AE / AF / AWB 锁定
+
+    /// 一键锁定 / 解锁 曝光、对焦、白平衡
+    func setLocked(_ locked: Bool) {
+        sessionQueue.async {
+            guard let device = self.activeDevice else { return }
+
+            if locked {
+                // 先让自动曝光/对焦收敛一下再锁，避免锁在半收敛状态
+                self.applyAutoModes(device)
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+
+            do {
+                try device.lockForConfiguration()
+                if locked {
+                    if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                    if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                    if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+                } else {
+                    if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                    if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { self.isLocked = locked }
+                self.sendStatus(state: locked ? "locked" : "idle")
+            } catch {
+                self.report("锁定曝光/对焦失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyAutoModes(_ device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+            if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+            device.unlockForConfiguration()
+        } catch {
+            // 忽略：下一步 lockForConfiguration 会再报错
+        }
+    }
+
+    // MARK: - WebSocket 连接
+
+    func connect(host: String, port: Int = 8765) {
+        disconnect()
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "ws://\(trimmed):\(port)") else {
+            report("PC 地址格式不正确：\(trimmed)")
+            return
+        }
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 10
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        urlSession = session
+        task = session.webSocketTask(with: url)
+        task?.resume()
+
+        DispatchQueue.main.async {
+            self.connectionState = .connecting
+            self.statusText = "连接中…"
+        }
+
+        receiveLoop()
+        sendJSON([
+            "type": "register",
+            "device_id": deviceID,
+            "fps": configuredFPS,
+            "model": UIDevice.current.model
+        ])
+        startHeartbeat()
+    }
+
+    func disconnect() {
+        stopHeartbeat()
+        stopRecordTick()
+        scheduleTimer?.cancel()
+        scheduleTimer = nil
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        DispatchQueue.main.async {
+            self.connectionState = .disconnected
+            self.statusText = "未连接"
+            self.countdown = 0
+        }
+    }
+
+    private func receiveLoop() {
+        task?.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    self.handle(text: text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) { self.handle(text: text) }
+                @unknown default:
+                    break
+                }
+                self.receiveLoop()
+            case .failure(let error):
+                DispatchQueue.main.async {
+                    self.connectionState = .failed
+                    self.statusText = "连接断开"
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func handle(text: String) {
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+
+        switch type {
+        case "ping":
+            // 立即回 pong，t1 = 手机收到 ping 的本地毫秒时间
+            markConnected()
+            let t1 = localNowMs()
+            sendJSON([
+                "type": "pong",
+                "seq": obj["seq"] ?? 0,
+                "t0": obj["t0"] ?? 0,
+                "t1": t1
+            ])
+
+        case "sync_result":
+            let offset = (obj["offset_ms"] as? Double) ?? 0
+            let rtt = (obj["rtt_ms"] as? Double) ?? 0
+            DispatchQueue.main.async {
+                self.offsetMs = offset
+                self.rttMs = rtt
+                self.connectionState = .connected
+                self.statusText = "已对时 offset \(String(format: "%.1f", offset))ms"
+            }
+
+        case "lock_camera":
+            let locked = (obj["locked"] as? Bool) ?? true
+            setLocked(locked)
+
+        case "schedule_record":
+            let scene = (obj["scene"] as? String) ?? "scene"
+            let take = (obj["take"] as? String) ?? "1"
+            let target = (obj["target_phone_ms"] as? Double) ?? 0
+            let duration = (obj["duration_sec"] as? Double) ?? 10
+            scheduleRecording(scene: scene, take: take, targetPhoneMs: target, durationSec: duration)
+
+        default:
+            break
+        }
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard let task = task,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else { return }
+        task.send(.string(text)) { [weak self] error in
+            if let error = error {
+                DispatchQueue.main.async { self?.errorMessage = "发送失败：\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    private func sendStatus(state: String?) {
+        DispatchQueue.main.async {
+            var payload: [String: Any] = [
+                "type": "status",
+                "fps": self.currentFPS > 0 ? self.currentFPS : self.configuredFPS,
+                "configured_fps": self.configuredFPS,
+                "locked": self.isLocked,
+                "recording": self.isRecording
+            ]
+            if let state = state { payload["state"] = state }
+            self.sendJSON(payload)
+        }
+    }
+
+    private func startHeartbeat() {
+        stopHeartbeat()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.sendStatus(state: nil)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    // MARK: - 预约开拍
+
+    private var scheduleTimer: DispatchSourceTimer?
+
+    /// 到 targetPhoneMs（本机毫秒时钟）时自动开始录制
+    private func scheduleRecording(scene: String, take: String, targetPhoneMs: Double, durationSec: Double) {
+        DispatchQueue.main.async {
+            self.scheduleTimer?.cancel()
+
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                let remain = targetPhoneMs - self.localNowMs()
+                if remain <= 0 {
+                    self.scheduleTimer?.cancel()
+                    self.scheduleTimer = nil
+                    self.countdown = 0
+                    self.beginRecording(scene: scene, take: take, durationSec: durationSec)
+                } else {
+                    // 只有整数值变化时才写 @Published，避免 2ms 轮询造成界面频繁刷新
+                    let c = Int(ceil(remain / 1000.0))
+                    if c != self.countdown { self.countdown = c }
+                }
+            }
+            self.scheduleTimer = timer
+            timer.resume()
+            self.statusText = "已预约，等待开拍"
+        }
+        sendStatus(state: "scheduled")
+    }
+
+    private func beginRecording(scene: String, take: String, durationSec: Double) {
+        let safeScene = scene.isEmpty ? "scene" : scene
+        let safeTake = take.isEmpty ? "1" : take
+        let safeID = deviceID.isEmpty ? "cam" : deviceID
+        let fileName = "\(safeScene)_\(safeTake)_\(safeID).mp4"
+        let url = documentsURL().appendingPathComponent(fileName)
+
+        sessionQueue.async {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            guard !self.movieOutput.isRecording else { return }
+            self.movieOutput.startRecording(to: url, recordingDelegate: self)
+
+            DispatchQueue.main.async {
+                self.isRecording = true
+                self.remainingRecordSec = durationSec
+                self.statusText = "录制中"
+                self.startRecordTick(durationSec: durationSec)
+            }
+            self.sendStatus(state: "recording")
+
+            // 到时长自动停止
+            sessionQueue.asyncAfter(deadline: .now() + durationSec) {
+                if self.movieOutput.isRecording {
+                    self.movieOutput.stopRecording()
+                }
+            }
+        }
+    }
+
+    func documentsURL() -> URL {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// 录制期间刷新剩余秒数（仅用于 UI 显示）
+    private func startRecordTick(durationSec: Double) {
+        recordTickTimer?.invalidate()
+        recordStartStamp = CACurrentMediaTime()
+        recordDurationSec = durationSec
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let elapsed = CACurrentMediaTime() - self.recordStartStamp
+            self.remainingRecordSec = max(0, self.recordDurationSec - elapsed)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        recordTickTimer = timer
+    }
+
+    private func stopRecordTick() {
+        recordTickTimer?.invalidate()
+        recordTickTimer = nil
+    }
+
+    /// 收到 PC 任意消息即视为链路可用
+    private func markConnected() {
+        DispatchQueue.main.async {
+            if self.connectionState != .connected {
+                self.connectionState = .connected
+                self.statusText = "已连接"
+            }
+        }
+    }
+
+    private func report(_ message: String) {
+        DispatchQueue.main.async {
+            self.errorMessage = message
+            self.statusText = message
+        }
+    }
+}
+
+// MARK: - AVCaptureFileOutputRecordingDelegate
+
+extension SyncCameraManager: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(_ output: AVCaptureFileOutput,
+                    didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection],
+                    error: Error?) {
+        DispatchQueue.main.async {
+            self.stopRecordTick()
+            self.isRecording = false
+            self.remainingRecordSec = 0
+            if let error = error {
+                self.errorMessage = "录制失败：\(error.localizedDescription)"
+                self.statusText = "录制失败"
+                self.sendStatus(state: "error")
+            } else {
+                self.lastSavedFile = outputFileURL.lastPathComponent
+                self.statusText = "已保存 \(self.lastSavedFile)"
+                self.sendJSON([
+                    "type": "record_done",
+                    "file": outputFileURL.lastPathComponent
+                ])
+                self.sendStatus(state: "idle")
+            }
+        }
+    }
+}
+
+// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate（帧率统计）
+
+extension SyncCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        frameCount += 1
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastFpsStamp
+        guard elapsed >= 1.0 else { return }
+
+        let fps = Double(frameCount) / elapsed
+        frameCount = 0
+        lastFpsStamp = now
+        DispatchQueue.main.async { self.currentFPS = fps }
+    }
+}
