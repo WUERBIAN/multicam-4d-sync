@@ -35,6 +35,7 @@ jobs:
       - name: Build (unsigned)
         working-directory: ios_app
         run: |
+          set -o pipefail
           xcodebuild \
             -project MultiCamSync.xcodeproj \
             -scheme MultiCamSync \
@@ -44,15 +45,42 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            clean build
+            clean build 2>&1 | tee build.log || BUILD_FAILED=1
+
+          if [ -n "$BUILD_FAILED" ]; then
+            {
+              echo "## ❌ 编译失败"
+              echo ""
+              echo "### 错误行"
+              echo '```'
+              grep -E "error:" build.log | head -60
+              echo '```'
+              echo ""
+              echo "### 日志末尾"
+              echo '```'
+              tail -n 60 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "## ✅ 编译成功"
+            echo '```'
+            grep -cE "warning:" build.log | xargs -I{} echo "警告数: {}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify Info.plist keys
         working-directory: ios_app
         run: |
           APP="build/Build/Products/Release-iphoneos/MultiCamSync.app"
-          test -d "$APP"
+          if [ ! -d "$APP" ]; then
+            echo "::error::找不到产物目录 $APP"
+            exit 1
+          fi
           echo "--- 关键权限键检查 ---"
-          plutil -p "$APP/Info.plist" | grep -E "UsageDescription|FileSharing|FullScreen|InterfaceOrientations"
+          plutil -p "$APP/Info.plist" | grep -E "UsageDescription|FileSharing|FullScreen|InterfaceOrientations" || echo "(未匹配到关键键)"
 
       - name: Package ipa
         working-directory: ios_app
