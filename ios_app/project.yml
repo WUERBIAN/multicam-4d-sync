@@ -1,6 +1,11 @@
 # XcodeGen 工程描述文件
 # 用法（macOS / GitHub Actions）：cd ios_app && xcodegen generate
 # 会生成 MultiCamSync.xcodeproj 和 Info.plist，无需手动在 Xcode 里新建工程。
+#
+# 云端编译注意事项（踩过的坑）：
+#   · runs-on 必须用 macos-15 或 macos-latest；macos-14 已于 2026-11-02 下线
+#   · SWIFT_VERSION 只能填 4.0 / 4.2 / 5.0 / 6.0
+#   · 闭包内引用实例属性必须显式写 self.
 
 name: MultiCamSync
 
