@@ -11,6 +11,7 @@
 
 import AVFoundation
 import Combine
+import CoreImage
 import Foundation
 import QuartzCore
 import UIKit
@@ -53,6 +54,13 @@ final class SyncCameraManager: NSObject, ObservableObject {
     // 帧率统计（由 videoDataQueue 串行访问）
     private var frameCount = 0
     private var lastFpsStamp = CACurrentMediaTime()
+
+    // 预览推流（由 videoDataQueue 串行访问）：低帧率小尺寸 JPEG，仅供 PC 控制台监看
+    private var previewEnabled = false
+    private var previewIntervalSec: Double = 0.5
+    private var lastPreviewStamp: Double = 0
+    private let ciContext = CIContext()
+    private let previewWidth: CGFloat = 640
 
     // 录制剩余时长显示
     private var recordStartStamp = CACurrentMediaTime()
@@ -289,11 +297,248 @@ final class SyncCameraManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - 能力上报 / 参数调节 / 预览推流
+
+    /// 设备能力：可用帧率列表、变焦范围、曝光范围等（供 PC 控制台渲染调节面板）
+    private func capabilities() -> [String: Any] {
+        guard let device = activeDevice else { return [:] }
+
+        var seen = Set<Double>()
+        var fpsOptions: [[String: Any]] = []
+        for fmt in device.formats {
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            guard dims.width == 1920, dims.height == 1080 else { continue }
+            let maxFps = maxFrameRate(of: fmt)
+            guard maxFps > 0 else { continue }
+            if seen.insert(maxFps).inserted {
+                fpsOptions.append(["w": Int(dims.width), "h": Int(dims.height), "fps": maxFps])
+            }
+        }
+        fpsOptions.sort { ($0["fps"] as? Double ?? 0) > ($1["fps"] as? Double ?? 0) }
+
+        let format = device.activeFormat
+        return [
+            "fps_options": fpsOptions,
+            "zoom_min": Double(device.minAvailableVideoZoomFactor),
+            "zoom_max": Double(min(device.maxAvailableVideoZoomFactor, 8.0)),
+            "exposure_bias_min": Double(device.minExposureTargetBias),
+            "exposure_bias_max": Double(device.maxExposureTargetBias),
+            "iso_min": Double(format.minISO),
+            "iso_max": Double(format.maxISO),
+            "duration_min": CMTimeGetSeconds(format.minExposureDuration),
+            "duration_max": CMTimeGetSeconds(format.maxExposureDuration),
+            "focus_lock_supported": device.isFocusModeSupported(.locked),
+            "wb_lock_supported": device.isWhiteBalanceModeSupported(.locked),
+            "exposure_custom_supported": device.isExposureModeSupported(.custom),
+            "model": UIDevice.current.model
+        ]
+    }
+
+    /// 当前相机参数（上报给 PC 控制台显示）
+    private func currentParams() -> [String: Any] {
+        guard let device = activeDevice else { return [:] }
+        let minDur = CMTimeGetSeconds(device.activeVideoMinFrameDuration)
+        let fps = minDur > 0 ? 1.0 / minDur : configuredFPS
+        return [
+            "fps": fps,
+            "zoom": Double(device.videoZoomFactor),
+            "exposure_mode": exposureModeName(device.exposureMode),
+            "exposure_bias": Double(device.exposureTargetBias),
+            "exposure_duration": CMTimeGetSeconds(device.exposureDuration),
+            "iso": Double(device.iso),
+            "focus_mode": focusModeName(device.focusMode),
+            "focus_position": Double(device.lensPosition),
+            "wb_mode": wbModeName(device.whiteBalanceMode)
+        ]
+    }
+
+    private func exposureModeName(_ mode: AVCaptureDevice.ExposureMode) -> String {
+        switch mode {
+        case .locked: return "locked"
+        case .custom: return "custom"
+        case .autoExpose, .continuousAutoExposure: return "auto"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func focusModeName(_ mode: AVCaptureDevice.FocusMode) -> String {
+        switch mode {
+        case .locked: return "locked"
+        case .autoFocus, .continuousAutoFocus: return "auto"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func wbModeName(_ mode: AVCaptureDevice.WhiteBalanceMode) -> String {
+        switch mode {
+        case .locked: return "locked"
+        case .autoWhiteBalance, .continuousAutoWhiteBalance: return "auto"
+        @unknown default: return "unknown"
+        }
+    }
+
+    /// 在 1920x1080 格式内切换到指定帧率（录制过程中不允许切换）
+    private func setFrameRate(_ fps: Double, device: AVCaptureDevice) -> String? {
+        if movieOutput.isRecording { return "录制中，不能切换帧率" }
+
+        let candidates = device.formats.filter { fmt in
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            guard dims.width == 1920, dims.height == 1080 else { return false }
+            return fmt.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= fps && fps <= $0.maxFrameRate }
+        }
+        guard let format = candidates.min(by: { a, b in
+            abs(maxFrameRate(of: a) - fps) < abs(maxFrameRate(of: b) - fps)
+        }) else {
+            return "该机型 1920x1080 不支持 \(Int(fps)) fps"
+        }
+
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.unlockForConfiguration()
+            DispatchQueue.main.async { self.configuredFPS = fps }
+            return nil
+        } catch {
+            return "切换帧率失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 应用 PC 下发的参数调节指令（未出现的键保持不变）
+    private func applyParams(_ p: [String: Any]) {
+        sessionQueue.async {
+            guard let device = self.activeDevice else { return }
+            var errors: [String] = []
+
+            if let fps = p["fps"] as? Double {
+                if let err = self.setFrameRate(fps, device: device) { errors.append(err) }
+            }
+
+            do {
+                try device.lockForConfiguration()
+
+                // 变焦（焦距）
+                if let zoom = p["zoom"] as? Double {
+                    let z = max(device.minAvailableVideoZoomFactor,
+                                min(CGFloat(zoom), device.maxAvailableVideoZoomFactor))
+                    device.videoZoomFactor = z
+                }
+
+                // 曝光模式
+                if let mode = p["exposure_mode"] as? String {
+                    switch mode {
+                    case "auto":
+                        if device.isExposureModeSupported(.continuousAutoExposure) {
+                            device.exposureMode = .continuousAutoExposure
+                        }
+                    case "locked":
+                        if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+                    case "custom":
+                        if device.isExposureModeSupported(.custom) {
+                            let fmt = device.activeFormat
+                            let durSec = (p["exposure_duration"] as? Double)
+                                ?? CMTimeGetSeconds(device.exposureDuration)
+                            let clampedDur = max(CMTimeGetSeconds(fmt.minExposureDuration),
+                                                 min(durSec, CMTimeGetSeconds(fmt.maxExposureDuration)))
+                            let isoRaw = (p["iso"] as? Double) ?? Double(device.iso)
+                            let clampedISO = max(fmt.minISO, min(Float(isoRaw), fmt.maxISO))
+                            device.setExposureModeCustom(
+                                duration: CMTime(seconds: clampedDur, preferredTimescale: 60000),
+                                iso: clampedISO,
+                                completionHandler: nil
+                            )
+                        } else {
+                            errors.append("该机型不支持手动曝光")
+                        }
+                    default:
+                        break
+                    }
+                }
+
+                // 曝光补偿
+                if let bias = p["exposure_bias"] as? Double {
+                    let b = max(device.minExposureTargetBias,
+                                min(Float(bias), device.maxExposureTargetBias))
+                    device.setExposureTargetBias(b, completionHandler: nil)
+                }
+
+                // 对焦模式
+                if let fmode = p["focus_mode"] as? String {
+                    switch fmode {
+                    case "auto":
+                        if device.isFocusModeSupported(.continuousAutoFocus) {
+                            device.focusMode = .continuousAutoFocus
+                        }
+                    case "locked":
+                        if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+                    default:
+                        break
+                    }
+                }
+
+                // 对焦位置（0 远 ~ 1 近）
+                if let pos = p["focus_position"] as? Double, device.isFocusModeSupported(.locked) {
+                    device.setFocusModeLocked(lensPosition: Float(max(0.0, min(1.0, pos))),
+                                               completionHandler: nil)
+                }
+
+                // 白平衡
+                if let wbm = p["wb_mode"] as? String {
+                    switch wbm {
+                    case "auto":
+                        if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                            device.whiteBalanceMode = .continuousAutoWhiteBalance
+                        }
+                    case "locked":
+                        if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+                    default:
+                        break
+                    }
+                }
+
+                device.unlockForConfiguration()
+            } catch {
+                errors.append("参数设置失败：\(error.localizedDescription)")
+            }
+
+            self.sendJSON([
+                "type": "param_result",
+                "ok": errors.isEmpty,
+                "errors": errors,
+                "params": self.currentParams()
+            ])
+        }
+    }
+
+    /// 把当前帧缩放成小尺寸 JPEG，通过 WebSocket 推给 PC 控制台监看
+    private func emitPreviewFrame(_ sampleBuffer: CMSampleBuffer) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let scale = previewWidth / max(ciImage.extent.width, 1)
+        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
+        guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.5) else { return }
+
+        sendJSON([
+            "type": "frame",
+            "w": Int(scaled.extent.width),
+            "h": Int(scaled.extent.height),
+            "t": localNowMs(),
+            "data": jpeg.base64EncodedString()
+        ])
+    }
+
     // MARK: - WebSocket 连接
 
     func connect(host: String, port: Int = 8765) {
         disconnect()
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            report("请先填写 PC IP")
+            return
+        }
         guard let url = URL(string: "ws://\(trimmed):\(port)") else {
             report("PC 地址格式不正确：\(trimmed)")
             return
@@ -319,6 +564,14 @@ final class SyncCameraManager: NSObject, ObservableObject {
             "fps": configuredFPS,
             "model": UIDevice.current.model
         ])
+        // 相机管线可能还没配置完，稍后异步补报一次能力与当前参数
+        sessionQueue.async {
+            self.sendJSON([
+                "type": "caps",
+                "caps": self.capabilities(),
+                "params": self.currentParams()
+            ])
+        }
         startHeartbeat()
     }
 
@@ -393,6 +646,30 @@ final class SyncCameraManager: NSObject, ObservableObject {
             let locked = (obj["locked"] as? Bool) ?? true
             setLocked(locked)
 
+        case "set_params":
+            if let params = obj["params"] as? [String: Any] {
+                applyParams(params)
+            }
+
+        case "get_caps":
+            sessionQueue.async {
+                self.sendJSON([
+                    "type": "caps",
+                    "caps": self.capabilities(),
+                    "params": self.currentParams()
+                ])
+            }
+
+        case "set_preview":
+            let enabled = (obj["enabled"] as? Bool) ?? false
+            var fps = (obj["fps"] as? Double) ?? 2.0
+            if fps <= 0 { fps = 2.0 }
+            videoDataQueue.async {
+                self.previewEnabled = enabled
+                self.previewIntervalSec = 1.0 / max(0.5, min(fps, 10.0))
+            }
+            sendJSON(["type": "preview_state", "enabled": enabled, "fps": fps])
+
         case "schedule_record":
             let scene = (obj["scene"] as? String) ?? "scene"
             let take = (obj["take"] as? String) ?? "1"
@@ -417,16 +694,20 @@ final class SyncCameraManager: NSObject, ObservableObject {
     }
 
     private func sendStatus(state: String?) {
-        DispatchQueue.main.async {
-            var payload: [String: Any] = [
-                "type": "status",
-                "fps": self.currentFPS > 0 ? self.currentFPS : self.configuredFPS,
-                "configured_fps": self.configuredFPS,
-                "locked": self.isLocked,
-                "recording": self.isRecording
-            ]
-            if let state = state { payload["state"] = state }
-            self.sendJSON(payload)
+        sessionQueue.async {
+            let params = self.currentParams()
+            DispatchQueue.main.async {
+                var payload: [String: Any] = [
+                    "type": "status",
+                    "fps": self.currentFPS > 0 ? self.currentFPS : self.configuredFPS,
+                    "configured_fps": self.configuredFPS,
+                    "locked": self.isLocked,
+                    "recording": self.isRecording,
+                    "params": params
+                ]
+                if let state = state { payload["state"] = state }
+                self.sendJSON(payload)
+            }
         }
     }
 
@@ -584,6 +865,13 @@ extension SyncCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                        from connection: AVCaptureConnection) {
         frameCount += 1
         let now = CACurrentMediaTime()
+
+        // 预览推流：低帧率小图，与录制互不影响
+        if previewEnabled, now - lastPreviewStamp >= previewIntervalSec {
+            lastPreviewStamp = now
+            emitPreviewFrame(sampleBuffer)
+        }
+
         let elapsed = now - lastFpsStamp
         guard elapsed >= 1.0 else { return }
 

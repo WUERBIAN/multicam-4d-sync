@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import socket
@@ -120,6 +121,16 @@ class Device:
     last_seen: float = field(default_factory=time.time)
     last_file: str = ""
 
+    # ---- 监看 / 参数调节 ----
+    caps: Dict[str, Any] = field(default_factory=dict)      # 设备能力（可用帧率、变焦范围…）
+    params: Dict[str, Any] = field(default_factory=dict)    # 当前参数（手机上报）
+    preview_on: bool = False
+    preview_fps: float = 0.0
+    frame: Optional[bytes] = None                            # 最新一帧预览（JPEG）
+    frame_ts: float = 0.0
+    frame_w: int = 0
+    frame_h: int = 0
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "device_id": self.device_id,
@@ -131,6 +142,13 @@ class Device:
             "ip": self.ip,
             "last_file": self.last_file,
             "age_sec": round(time.time() - self.last_seen, 1),
+            "caps": self.caps,
+            "params": self.params,
+            "preview_on": self.preview_on,
+            "preview_fps": self.preview_fps,
+            "has_frame": self.frame is not None,
+            "frame_age_sec": round(time.time() - self.frame_ts, 2) if self.frame_ts else None,
+            "frame_size": [self.frame_w, self.frame_h],
         }
 
 
@@ -213,6 +231,46 @@ class SyncHub:
                 state = msg.get("state")
                 if state:
                     dev.status = str(state)
+                if isinstance(msg.get("params"), dict):
+                    dev.params = msg["params"]
+
+            elif mtype == "caps":
+                caps = msg.get("caps")
+                if isinstance(caps, dict):
+                    dev.caps = caps
+                    LOG.info("[%s] 能力上报: %s", dev.device_id,
+                             json.dumps(caps, ensure_ascii=False)[:400])
+
+            elif mtype == "param_result":
+                if isinstance(msg.get("params"), dict):
+                    dev.params = msg["params"]
+                errs = msg.get("errors") or []
+                if errs:
+                    LOG.warning("[%s] 参数设置部分失败: %s", dev.device_id,
+                                "; ".join(str(e) for e in errs))
+                else:
+                    LOG.info("[%s] 参数已应用: %s", dev.device_id,
+                             json.dumps(dev.params, ensure_ascii=False)[:400])
+
+            elif mtype == "preview_state":
+                dev.preview_on = bool(msg.get("enabled"))
+                try:
+                    dev.preview_fps = float(msg.get("fps") or 0.0)
+                except (TypeError, ValueError):
+                    dev.preview_fps = 0.0
+                LOG.info("[%s] 预览推流 %s (%.1f fps)", dev.device_id,
+                         "开启" if dev.preview_on else "关闭", dev.preview_fps)
+
+            elif mtype == "frame":
+                data = msg.get("data")
+                if isinstance(data, str):
+                    try:
+                        dev.frame = base64.b64decode(data)
+                        dev.frame_ts = time.time()
+                        dev.frame_w = int(msg.get("w") or 0)
+                        dev.frame_h = int(msg.get("h") or 0)
+                    except Exception as exc:  # noqa: BLE001
+                        LOG.warning("[%s] 预览帧解码失败: %s", dev.device_id, exc)
 
             elif mtype == "record_done":
                 dev.last_file = str(msg.get("file", ""))
@@ -226,6 +284,10 @@ class SyncHub:
             elif mtype == "register":
                 if msg.get("fps") is not None:
                     dev.fps = msg.get("fps")
+                if isinstance(msg.get("caps"), dict):
+                    dev.caps = msg["caps"]
+                if isinstance(msg.get("params"), dict):
+                    dev.params = msg["params"]
 
             else:
                 LOG.debug("[%s] 未处理消息: %s", dev.device_id, msg)
@@ -403,6 +465,56 @@ class SyncHub:
         )
         return record
 
+    # ---------------- 参数调节 / 预览控制 ---------------- #
+    def _targets(self, device_id: Optional[str]) -> List[Device]:
+        if not device_id or device_id == "all":
+            return list(self.devices.values())
+        dev = self.devices.get(device_id)
+        return [dev] if dev is not None else []
+
+    async def send_params(self, params: Dict[str, Any], device_id: Optional[str] = None) -> Dict[str, Any]:
+        """向指定机位（或全部）下发参数调节指令。"""
+        payload = json.dumps({"type": "set_params", "params": params}, ensure_ascii=False)
+        targets = self._targets(device_id)
+        sent = 0
+        for dev in targets:
+            try:
+                await dev.ws.send(payload)
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("[%s] 参数下发失败: %s", dev.device_id, exc)
+        LOG.info("下发参数 %s -> %d 台 (%s)",
+                 json.dumps(params, ensure_ascii=False), sent, device_id or "all")
+        return {"sent": sent, "targets": [d.device_id for d in targets]}
+
+    async def set_preview(self, enabled: bool, fps: float, device_id: Optional[str] = None) -> Dict[str, Any]:
+        """开关预览推流（低帧率 JPEG，仅用于监看，不影响录制）。"""
+        payload = json.dumps({"type": "set_preview", "enabled": enabled, "fps": fps}, ensure_ascii=False)
+        targets = self._targets(device_id)
+        sent = 0
+        for dev in targets:
+            try:
+                await dev.ws.send(payload)
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("[%s] 预览指令失败: %s", dev.device_id, exc)
+        LOG.info("预览推流 enabled=%s fps=%.1f -> %d 台 (%s)",
+                 enabled, fps, sent, device_id or "all")
+        return {"sent": sent, "targets": [d.device_id for d in targets]}
+
+    async def request_caps(self, device_id: Optional[str] = None) -> Dict[str, Any]:
+        """请求机位重新上报能力（可用帧率、变焦范围、曝光范围等）。"""
+        payload = json.dumps({"type": "get_caps"})
+        targets = self._targets(device_id)
+        sent = 0
+        for dev in targets:
+            try:
+                await dev.ws.send(payload)
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("[%s] 能力请求失败: %s", dev.device_id, exc)
+        return {"sent": sent, "targets": [d.device_id for d in targets]}
+
     # ---------------- 状态快照 ---------------- #
     def snapshot(self) -> Dict[str, Any]:
         return {
@@ -434,6 +546,11 @@ async def ws_handler(ws: Any, *_args: Any) -> None:
             return
 
         recv_task = asyncio.create_task(hub.receive_loop(dev))
+        # 让机位上报能力（可用帧率 / 变焦范围 / 曝光范围），供控制台渲染调节面板
+        try:
+            await ws.send(json.dumps({"type": "get_caps"}))
+        except Exception:  # noqa: BLE001
+            pass
         # 新设备上线自动对时 10 轮
         await hub.sync_device(dev)
         await recv_task
@@ -511,6 +628,65 @@ async def handle_record(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "record": record})
 
 
+async def handle_frame(request: web.Request) -> web.Response:
+    """返回某台机位最新一帧预览（JPEG）。"""
+    dev = HUB.devices.get(request.match_info["device_id"])  # type: ignore[name-defined]
+    if dev is None or dev.frame is None:
+        return web.Response(status=404, text="no frame")
+    return web.Response(
+        body=dev.frame,
+        content_type="image/jpeg",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+async def handle_params(request: web.Request) -> web.Response:
+    """下发参数调节指令：{"device_id": "cam1"|"all", "params": {...}}"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    params = body.get("params")
+    if not isinstance(params, dict) or not params:
+        return web.json_response({"ok": False, "error": "params 不能为空"}, status=400)
+
+    device_id = str(body.get("device_id") or "all")
+    res = await HUB.send_params(params, device_id)  # type: ignore[name-defined]
+    if res["sent"] == 0:
+        return web.json_response({"ok": False, "error": "没有匹配的在线机位", **res}, status=400)
+    return web.json_response({"ok": True, **res})
+
+
+async def handle_preview(request: web.Request) -> web.Response:
+    """开关预览推流：{"device_id": "all", "enabled": true, "fps": 2}"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    enabled = bool(body.get("enabled", True))
+    try:
+        fps = max(0.5, min(10.0, float(body.get("fps", 2))))
+    except (TypeError, ValueError):
+        fps = 2.0
+    device_id = str(body.get("device_id") or "all")
+
+    res = await HUB.set_preview(enabled, fps, device_id)  # type: ignore[name-defined]
+    return web.json_response({"ok": True, "enabled": enabled, "fps": fps, **res})
+
+
+async def handle_caps(request: web.Request) -> web.Response:
+    """请求机位重新上报能力。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    device_id = str(body.get("device_id") or "all")
+    res = await HUB.request_caps(device_id)  # type: ignore[name-defined]
+    return web.json_response({"ok": True, **res})
+
+
 def build_http_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", handle_index)
@@ -518,6 +694,10 @@ def build_http_app() -> web.Application:
     app.router.add_post("/api/resync", handle_resync)
     app.router.add_post("/api/lock", handle_lock)
     app.router.add_post("/api/record", handle_record)
+    app.router.add_get("/api/frame/{device_id}", handle_frame)
+    app.router.add_post("/api/params", handle_params)
+    app.router.add_post("/api/preview", handle_preview)
+    app.router.add_post("/api/caps", handle_caps)
     return app
 
 
@@ -589,6 +769,44 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .row-head h2 { font-size: 16px; margin: 0; font-weight: 600; }
   .pill { font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; }
   .hint { color: var(--muted); font-size: 13px; margin-top: 10px; }
+
+  /* ---- 监看与参数调节 ---- */
+  .g-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .chk { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--fg); margin: 0; cursor: pointer; }
+  .chk input { width: auto; padding: 0; }
+  select, input.num {
+    width: 100%; padding: 8px 10px; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 8px; font-size: 14px; outline: none;
+  }
+  select:focus, input.num:focus { border-color: var(--accent); }
+  input[type=range] { width: 100%; padding: 0; background: transparent; border: none; accent-color: var(--accent); }
+  .ctl-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 860px) { .ctl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .ctl label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .ctl .v { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .mini { padding: 9px 14px; font-size: 14px; font-weight: 600; border-radius: 8px; }
+  .mini.primary { background: #1f6feb; border-color: #1f6feb; }
+  .g-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+  .cams { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+  @media (max-width: 980px) { .cams { grid-template-columns: 1fr; } }
+  .cam { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .cam-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .cam-head b { font-size: 15px; }
+  .cam-view {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+    border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
+  }
+  .cam-view img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .cam-ph {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 13px; text-align: center; padding: 0 12px;
+  }
+  .cam-ctl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; margin-top: 12px; }
+  .cam-actions { margin-top: 12px; display: flex; gap: 10px; }
+  .cam-params {
+    margin-top: 10px; font-size: 12px; color: var(--muted);
+    font-family: ui-monospace, Consolas, monospace; word-break: break-all;
+  }
 </style>
 </head>
 <body>
@@ -649,6 +867,92 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <div class="row-head">
+      <h2>实时监看与参数调节</h2>
+      <span class="pill">预览仅用于监看，不影响 1080p 录制</span>
+    </div>
+
+    <div class="g-bar">
+      <label class="chk"><input type="checkbox" id="pv-on"> 开启预览推流</label>
+      <div style="width:140px">
+        <select id="pv-fps">
+          <option value="1">预览 1 fps</option>
+          <option value="2" selected>预览 2 fps</option>
+          <option value="4">预览 4 fps</option>
+        </select>
+      </div>
+      <button class="mini" id="btn-caps">重新获取能力</button>
+    </div>
+
+    <div class="ctl-grid" id="g-ctl">
+      <div class="ctl">
+        <label>帧率</label>
+        <select data-k="fps">
+          <option value="">不下发</option>
+          <option value="120">120 fps</option>
+          <option value="60">60 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>曝光模式</label>
+        <select data-k="exposure_mode">
+          <option value="">不下发</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+          <option value="custom">手动</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>曝光补偿 (EV)</label>
+        <input class="num" type="number" step="0.1" data-k="exposure_bias" placeholder="如 -0.5">
+      </div>
+      <div class="ctl">
+        <label>变焦倍数</label>
+        <input class="num" type="number" step="0.1" min="1" data-k="zoom" placeholder="如 2.0">
+      </div>
+      <div class="ctl">
+        <label>对焦模式</label>
+        <select data-k="focus_mode">
+          <option value="">不下发</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>对焦位置 (0~1)</label>
+        <input class="num" type="number" step="0.05" min="0" max="1" data-k="focus_position" placeholder="如 0.5">
+      </div>
+      <div class="ctl">
+        <label>白平衡</label>
+        <select data-k="wb_mode">
+          <option value="">不下发</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>手动快门 (秒)</label>
+        <input class="num" type="number" step="0.001" data-k="exposure_duration" placeholder="如 0.008">
+      </div>
+      <div class="ctl">
+        <label>手动 ISO</label>
+        <input class="num" type="number" step="10" data-k="iso" placeholder="如 400">
+      </div>
+    </div>
+
+    <div class="g-actions">
+      <button class="mini primary" id="btn-apply-all">应用到全部机位</button>
+      <button class="mini" id="btn-lock-all">锁定 AE/AF/AWB</button>
+      <button class="mini" id="btn-unlock-all">解锁 AE/AF/AWB</button>
+    </div>
+    <p class="hint">留空的项不会下发。帧率切换只在 1920×1080 格式内选择，老机型不支持 120fps 时会选最接近的可用值。</p>
+
+    <div class="cams" id="cams"></div>
+    <p class="empty" id="cams-empty">暂无在线机位。</p>
+  </div>
+
+  <div class="card">
     <div class="row-head"><h2>操作日志</h2></div>
     <pre class="log" id="log">等待操作…</pre>
   </div>
@@ -694,6 +998,237 @@ function esc(v) {
   return String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
+/* ---------------- 监看卡片 + 单独调节 ---------------- */
+const camCards = new Map();
+
+function fmtParams(p) {
+  if (!p || !Object.keys(p).length) return '参数未上报';
+  const parts = [];
+  if (p.fps != null) parts.push('fps ' + Math.round(p.fps));
+  if (p.zoom != null) parts.push('变焦 ' + Number(p.zoom).toFixed(2) + 'x');
+  if (p.exposure_mode) parts.push('曝光 ' + p.exposure_mode);
+  if (p.exposure_bias != null) parts.push('EV ' + Number(p.exposure_bias).toFixed(2));
+  if (p.focus_mode) parts.push('对焦 ' + p.focus_mode);
+  if (p.wb_mode) parts.push('WB ' + p.wb_mode);
+  return parts.join(' · ');
+}
+
+function updateRangeLabel(inp) {
+  const ctl = inp.closest('.ctl');
+  if (!ctl) return;
+  const v = ctl.querySelector('.v');
+  if (v) v.textContent = inp.value;
+}
+
+function collectParams(root, onlyDirty) {
+  const out = {};
+  root.querySelectorAll('[data-k]').forEach(inp => {
+    const k = inp.dataset.k;
+    if (onlyDirty && !inp.dataset.dirty) return;
+    const raw = (inp.value || '').trim();
+    if (raw === '') return;
+    if (inp.type === 'range' || inp.type === 'number') {
+      const n = parseFloat(raw);
+      if (!Number.isNaN(n)) out[k] = n;
+    } else {
+      out[k] = raw;
+    }
+  });
+  return out;
+}
+
+function createCard(d) {
+  const el = document.createElement('div');
+  el.className = 'cam';
+  el.innerHTML = `
+    <div class="cam-head">
+      <b class="cam-id"></b>
+      <span class="cam-badge"></span>
+      <span class="pill cam-fps"></span>
+    </div>
+    <div class="cam-view">
+      <img class="cam-img" alt="预览画面">
+      <div class="cam-ph">预览未开启</div>
+    </div>
+    <div class="cam-ctl">
+      <div class="ctl">
+        <label>帧率</label>
+        <select data-k="fps"><option value="">不变</option></select>
+      </div>
+      <div class="ctl">
+        <label>曝光模式</label>
+        <select data-k="exposure_mode">
+          <option value="">不变</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+          <option value="custom">手动</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>曝光补偿 <span class="v"></span></label>
+        <input type="range" data-k="exposure_bias" min="-2" max="2" step="0.1" value="0">
+      </div>
+      <div class="ctl">
+        <label>变焦 <span class="v"></span></label>
+        <input type="range" data-k="zoom" min="1" max="8" step="0.1" value="1">
+      </div>
+      <div class="ctl">
+        <label>对焦模式</label>
+        <select data-k="focus_mode">
+          <option value="">不变</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>对焦位置 <span class="v"></span></label>
+        <input type="range" data-k="focus_position" min="0" max="1" step="0.01" value="0.5">
+      </div>
+      <div class="ctl">
+        <label>白平衡</label>
+        <select data-k="wb_mode">
+          <option value="">不变</option>
+          <option value="auto">自动</option>
+          <option value="locked">锁定</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>手动快门 (秒)</label>
+        <input class="num" type="number" step="0.001" data-k="exposure_duration" placeholder="如 0.008">
+      </div>
+      <div class="ctl">
+        <label>手动 ISO</label>
+        <input class="num" type="number" step="10" data-k="iso" placeholder="如 400">
+      </div>
+    </div>
+    <div class="cam-actions">
+      <button class="mini primary" data-act="apply">应用到本机</button>
+    </div>
+    <div class="cam-params">参数未上报</div>`;
+
+  const card = { el, id: d.device_id, imgUrl: null, capsKey: '' };
+  el.querySelector('.cam-id').textContent = d.device_id;
+
+  el.querySelectorAll('[data-k]').forEach(inp => {
+    const mark = () => { inp.dataset.dirty = '1'; updateRangeLabel(inp); };
+    inp.addEventListener('input', mark);
+    inp.addEventListener('change', mark);
+  });
+
+  el.querySelector('[data-act=apply]').addEventListener('click', async () => {
+    const params = collectParams(el, true);
+    if (!Object.keys(params).length) { log(card.id + '：没有改动任何参数'); return; }
+    try {
+      const r = await post('/api/params', { device_id: card.id, params });
+      if (r.ok) {
+        log(card.id + '：已下发 ' + JSON.stringify(params));
+        el.querySelectorAll('[data-k]').forEach(i => { delete i.dataset.dirty; });
+      } else {
+        log(card.id + '：下发失败 ' + (r.error || ''));
+      }
+    } catch (e) { log(card.id + '：下发异常 ' + e.message); }
+  });
+
+  return card;
+}
+
+function updateCard(card, d) {
+  const el = card.el;
+  el.dataset.preview = d.preview_on ? '1' : '0';
+  el.querySelector('.cam-badge').innerHTML = badge(d.status);
+  el.querySelector('.cam-fps').textContent =
+    d.fps == null ? '— fps' : (Math.round(d.fps * 10) / 10) + ' fps';
+
+  const caps = d.caps || {};
+  const capsKey = JSON.stringify(caps);
+  if (capsKey !== card.capsKey) {
+    card.capsKey = capsKey;
+    const fpsSel = el.querySelector('[data-k=fps]');
+    if (fpsSel) {
+      const cur = fpsSel.value;
+      const list = (caps.fps_options || []).map(o => Number(o.fps));
+      const uniq = [...new Set(list)].sort((a, b) => b - a);
+      fpsSel.innerHTML = '<option value="">不变</option>' +
+        uniq.map(f => `<option value="${f}">${f} fps</option>`).join('');
+      fpsSel.value = cur;
+    }
+    const zoom = el.querySelector('[data-k=zoom]');
+    if (zoom && caps.zoom_max) {
+      zoom.min = caps.zoom_min || 1;
+      zoom.max = Math.min(Number(caps.zoom_max) || 8, 8);
+    }
+    const bias = el.querySelector('[data-k=exposure_bias]');
+    if (bias && caps.exposure_bias_max != null) {
+      bias.min = Number(caps.exposure_bias_min);
+      bias.max = Number(caps.exposure_bias_max);
+    }
+  }
+
+  const p = d.params || {};
+  el.querySelectorAll('[data-k]').forEach(inp => {
+    if (inp.dataset.dirty) return;
+    const k = inp.dataset.k;
+    if (p[k] == null) return;
+    if (inp.type === 'range' || inp.type === 'number') inp.value = p[k];
+    else inp.value = String(p[k]);
+    updateRangeLabel(inp);
+  });
+
+  el.querySelector('.cam-params').textContent = '当前：' + fmtParams(p);
+
+  const ph = el.querySelector('.cam-ph');
+  const img = el.querySelector('.cam-img');
+  if (!d.preview_on) {
+    ph.textContent = '预览未开启（勾选上方「开启预览推流」）';
+    ph.style.display = 'flex';
+    img.style.visibility = 'hidden';
+  } else if (!d.has_frame) {
+    ph.textContent = '等待画面…';
+    ph.style.display = 'flex';
+    img.style.visibility = 'hidden';
+  } else {
+    ph.style.display = 'none';
+    img.style.visibility = 'visible';
+  }
+}
+
+function renderCams(devices) {
+  const wrap = $('cams');
+  const ids = devices.map(d => d.device_id);
+  for (const [id, card] of camCards) {
+    if (!ids.includes(id)) {
+      if (card.imgUrl) URL.revokeObjectURL(card.imgUrl);
+      card.el.remove();
+      camCards.delete(id);
+    }
+  }
+  devices.forEach(d => {
+    let card = camCards.get(d.device_id);
+    if (!card) {
+      card = createCard(d);
+      camCards.set(d.device_id, card);
+      wrap.appendChild(card.el);
+    }
+    updateCard(card, d);
+  });
+  $('cams-empty').style.display = devices.length ? 'none' : 'block';
+}
+
+async function pullFrames() {
+  for (const [id, card] of camCards) {
+    if (card.el.dataset.preview !== '1') continue;
+    try {
+      const r = await fetch('/api/frame/' + encodeURIComponent(id) + '?t=' + Date.now());
+      if (!r.ok) continue;
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      card.el.querySelector('.cam-img').src = url;
+      if (card.imgUrl) URL.revokeObjectURL(card.imgUrl);
+      card.imgUrl = url;
+    } catch (e) { /* 单帧失败忽略 */ }
+  }
+}
+
 async function refresh() {
   try {
     const r = await fetch('/api/status');
@@ -703,6 +1238,8 @@ async function refresh() {
     $('port-hint').textContent = s.ws_port;
     $('pill-count').textContent = `在线 ${s.device_count} 台 / 已对时 ${s.synced_count} 台`;
     if (!takeTouched) { $('take').value = s.take; }
+
+    renderCams(s.devices);
 
     const tb = $('tbody');
     if (!s.devices.length) {
@@ -766,8 +1303,58 @@ $('btn-rec').addEventListener('click', async (ev) => {
   b.disabled = false; refresh();
 });
 
+$('pv-on').addEventListener('change', async (ev) => {
+  const enabled = ev.currentTarget.checked;
+  const fps = parseFloat($('pv-fps').value) || 2;
+  try {
+    const r = await post('/api/preview', { enabled, fps, device_id: 'all' });
+    log(`预览推流 ${enabled ? '开启' : '关闭'}（${fps} fps）→ ${r.sent} 台`);
+  } catch (e) { log('预览指令失败: ' + e.message); }
+});
+
+$('pv-fps').addEventListener('change', async () => {
+  if (!$('pv-on').checked) return;
+  const fps = parseFloat($('pv-fps').value) || 2;
+  try {
+    const r = await post('/api/preview', { enabled: true, fps, device_id: 'all' });
+    log(`预览帧率改为 ${fps} fps → ${r.sent} 台`);
+  } catch (e) { log('预览指令失败: ' + e.message); }
+});
+
+$('btn-caps').addEventListener('click', async () => {
+  try {
+    const r = await post('/api/caps', { device_id: 'all' });
+    log(`已请求机位上报能力 → ${r.sent} 台`);
+  } catch (e) { log('能力请求失败: ' + e.message); }
+});
+
+$('btn-apply-all').addEventListener('click', async () => {
+  const params = collectParams($('g-ctl'), false);
+  if (!Object.keys(params).length) { log('统一调整：没有填写任何参数'); return; }
+  try {
+    const r = await post('/api/params', { device_id: 'all', params });
+    if (r.ok) log(`统一调整已下发 → ${r.sent} 台：${JSON.stringify(params)}`);
+    else log('统一调整失败：' + (r.error || ''));
+  } catch (e) { log('统一调整异常: ' + e.message); }
+});
+
+$('btn-lock-all').addEventListener('click', async () => {
+  try {
+    const r = await post('/api/lock', { locked: true });
+    log(`已广播锁定 AE/AF/AWB → ${r.sent} 台`);
+  } catch (e) { log('锁定失败: ' + e.message); }
+});
+
+$('btn-unlock-all').addEventListener('click', async () => {
+  try {
+    const r = await post('/api/lock', { locked: false });
+    log(`已广播解锁 AE/AF/AWB → ${r.sent} 台`);
+  } catch (e) { log('解锁失败: ' + e.message); }
+});
+
 refresh();
 setInterval(refresh, 800);
+setInterval(pullFrames, 400);
 $('take').addEventListener('input', () => { takeTouched = true; });
 </script>
 </body>

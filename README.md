@@ -362,3 +362,51 @@ Xcode 只有 macOS 版，Windows 上装不了。没有 Mac 时走这条路：
 - **构建秒变 Cancelled（只跑 1~2 秒）**：`runs-on` 用了已下线的镜像标签。`macos-14` 已于 2026-11-02 退役，现在用 `macos-15`（或 `macos-latest` = macOS 26）
 - 若报 `invalid value '5.9' in '-swift-version 5.9'`：`SWIFT_VERSION` 只能填 `4.0 / 4.2 / 5.0 / 6.0`，本项目固定用 `5.0`（Swift 5 语言模式，避开 Swift 6 严格并发检查）
 - 若报 iOS 部署目标告警：Xcode 26 起最低只支持 15.6，`project.yml` 里已改为 `15.6`
+
+---
+
+## 十、实时监看与参数调节
+
+控制台新增「实时监看与参数调节」卡片：每台机位一块预览画面 + 一组独立控件，顶部还有一套「统一调整」控件。
+
+### 监看是怎么做的
+
+- 手机端从 `AVCaptureVideoDataOutput` 抓帧 → 缩放到宽 640 → JPEG（质量 0.5）→ base64 → 通过**已有的 WebSocket** 推给 PC
+- PC 缓存每台最新一帧，浏览器用 `GET /api/frame/{device_id}` 轮询（约 2.5 次/秒）显示
+- **预览只是监看用**，与录制完全独立：录制仍是 1080p@120fps 全质量，不会因为开了预览而掉帧
+- 预览帧率可选 1 / 2 / 4 fps；多机位时建议 1~2 fps，避免挤占无线带宽
+
+### 可调参数
+
+| 参数 | 键名 | 取值 | 说明 |
+| --- | --- | --- | --- |
+| 帧率 | `fps` | 30 / 60 / 120 | 只在 1920×1080 格式内切换；不支持时自动选最接近的可用值；录制中不可切换 |
+| 变焦（焦距） | `zoom` | 1.0 ~ 设备上限 | 数字变焦倍数，范围由机位能力上报 |
+| 曝光模式 | `exposure_mode` | `auto` / `locked` / `custom` | `custom` 需配合下面两项 |
+| 手动快门 | `exposure_duration` | 秒 | 自动按机型能力范围夹紧 |
+| 手动 ISO | `iso` | 数值 | 自动按机型能力范围夹紧 |
+| 曝光补偿 | `exposure_bias` | EV | 范围由机位上报（常见 -2 ~ +2） |
+| 对焦模式 | `focus_mode` | `auto` / `locked` | |
+| 对焦位置 | `focus_position` | 0（远）~ 1（近） | 配合 `locked` 使用 |
+| 白平衡 | `wb_mode` | `auto` / `locked` | |
+
+所有参数都支持**单台下发**和**全部下发**（`device_id: "cam1"` 或 `"all"`），未出现的键保持不变。
+
+### 新增 HTTP 接口
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/frame/{device_id}` | GET | 该机位最新一帧预览（JPEG） |
+| `/api/params` | POST | `{"device_id": "cam1"\|"all", "params": {...}}` 下发参数 |
+| `/api/preview` | POST | `{"device_id": "all", "enabled": true, "fps": 2}` 开关预览推流 |
+| `/api/caps` | POST | 请求机位重新上报能力（可用帧率、变焦范围、曝光范围） |
+
+### 新增 WebSocket 消息（手机 → PC）
+
+`caps`（能力 + 当前参数）、`param_result`（参数应用结果与最新值）、`preview_state`（预览开关状态）、`frame`（预览帧）。
+
+### 已知限制
+
+- 预览有 100~200 ms 延迟，仅用于监看，**不能用于帧级对齐**
+- 变焦是数字变焦，会降低画质；做 4D 重建建议保持 1.0
+- 改帧率会重新协商 `activeFormat`，切换瞬间预览可能闪一下
