@@ -18,10 +18,12 @@ struct CameraPreviewView: UIViewRepresentable {
         let view = PreviewUIView()
         view.videoPreviewLayer.session = session
         view.videoPreviewLayer.videoGravity = .resizeAspect
-        // 连接在 session 配置完成后才可用，稍等一下再设置方向
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            if let conn = view.videoPreviewLayer.connection {
-                self.onReady(conn)
+        // 连接在 session 配置完成后才可用；分两次重试，避免启动慢时错过设置方向的时机
+        for delay in [0.6, 1.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if let conn = view.videoPreviewLayer.connection {
+                    self.onReady(conn)
+                }
             }
         }
         return view
@@ -57,7 +59,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             CameraPreviewView(session: camera.session) { conn in
-                camera.applyLandscapeRightToPreview(conn)
+                camera.attachPreviewConnection(conn)
             }
             .ignoresSafeArea()
 
@@ -135,6 +137,13 @@ struct ContentView: View {
         let fps = camera.currentFPS > 0 ? camera.currentFPS : camera.configuredFPS
         guard fps > 0 else { return "FPS --" }
         return String(format: "%.0f fps", fps)
+    }
+
+    private var rotationText: String {
+        var text = "方向 \(camera.appliedRotation)°"
+        if camera.manualRotation != 0 { text += " 补偿\(camera.manualRotation)°" }
+        if !camera.rotationOK { text += " 未生效" }
+        return text
     }
 
     // MARK: 居中倒计时 / REC
@@ -238,6 +247,25 @@ struct ContentView: View {
                         .background(Color.purple.opacity(0.9))
                         .cornerRadius(10)
                 }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    focusedField = nil
+                    camera.cycleManualRotation()
+                } label: {
+                    Text("画面旋转 +90°")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.16))
+                        .cornerRadius(10)
+                }
+
+                Text(rotationText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(camera.rotationOK ? .white.opacity(0.85) : .orange)
+                    .lineLimit(1)
             }
 
             HStack {

@@ -41,6 +41,20 @@ final class SyncCameraManager: NSObject, ObservableObject {
     @Published private(set) var rttMs: Double = 0
     @Published private(set) var errorMessage: String = ""
 
+    // MARK: - 画面方向
+
+    /// 用户手动旋转补偿（0 / 90 / 180 / 270），持久化到 UserDefaults
+    @Published private(set) var manualRotation: Int = 0
+    /// 预览连接实际生效的旋转角（读回系统属性，界面显示与排查用）
+    @Published private(set) var appliedRotation: Int = 0
+    /// 系统是否接受了期望角度（false = 连接旋转被拒绝或被重置）
+    @Published private(set) var rotationOK: Bool = true
+
+    /// 界面方向对应的基准角；只在主线程更新，其它线程只读
+    private var baseAngle: Int = 90
+    private weak var previewConnection: AVCaptureConnection?
+    private var orientationObserver: NSObjectProtocol?
+
     // MARK: - 相机管线
 
     let session = AVCaptureSession()
@@ -85,7 +99,15 @@ final class SyncCameraManager: NSObject, ObservableObject {
         let wallMs = Date().timeIntervalSince1970 * 1000.0
         let monoMs = CACurrentMediaTime() * 1000.0
         self.bootEpochOffsetMs = wallMs - monoMs
+        self.manualRotation = UserDefaults.standard.integer(forKey: "manual_rotation")
         super.init()
+    }
+
+    deinit {
+        if let observer = orientationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
     }
 
     /// 本地毫秒时间（Unix epoch 毫秒口径，与 PC 端 time.time()*1000 对应）
@@ -98,6 +120,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
     func configureSession() {
         // 防息屏：长时间拍摄不灭屏
         UIApplication.shared.isIdleTimerDisabled = true
+        startOrientationObserver()
 
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -171,7 +194,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
 
         session.commitConfiguration()
 
-        // 连接属性：关闭防抖 + 锁定 landscapeRight
+        // 连接属性：关闭防抖 + 按当前界面方向设置旋转角
         if let conn = movieOutput.connection(with: .video) { configureConnection(conn) }
         if let conn = videoDataOutput.connection(with: .video) { configureConnection(conn) }
 
@@ -180,6 +203,9 @@ final class SyncCameraManager: NSObject, ObservableObject {
 
         isConfigured = true
         session.startRunning()
+
+        // 会话启动 + 切换 activeFormat 都会重建连接，旋转属性可能被重置，启动后再应用一次
+        sessionQueue.asyncAfter(deadline: .now() + 0.3) { self.refreshOrientation() }
     }
 
     private func configureConnection(_ conn: AVCaptureConnection) {
@@ -187,22 +213,122 @@ final class SyncCameraManager: NSObject, ObservableObject {
         if conn.isVideoStabilizationSupported {
             conn.preferredVideoStabilizationMode = .off
         }
-        applyLandscapeRight(conn)
+        _ = applyRotation(conn, angle: targetAngle(), isPreview: false)
     }
 
-    /// 锁定输出方向为 landscapeRight（横屏，Home 键在右侧）。
-    /// iOS 17 起 videoOrientation 被 videoRotationAngle 取代，后置相机 90° 等价 landscapeRight。
-    private func applyLandscapeRight(_ conn: AVCaptureConnection) {
-        if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(90) {
-            conn.videoRotationAngle = 90
-        } else {
-            conn.videoOrientation = .landscapeRight
+    // MARK: - 画面方向
+
+    /// 后置相机角度约定：portrait 0° / landscapeRight 90° /
+    /// portraitUpsideDown 180° / landscapeLeft 270°。必须在主线程调用。
+    private func updateBaseAngle() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let orientation = scene?.interfaceOrientation ?? .landscapeRight
+
+        switch orientation {
+        case .portrait: baseAngle = 0
+        case .portraitUpsideDown: baseAngle = 180
+        case .landscapeRight: baseAngle = 90
+        case .landscapeLeft: baseAngle = 270
+        default: baseAngle = 90
         }
     }
 
-    /// 供预览层使用：让预览与成片方向一致
-    func applyLandscapeRightToPreview(_ conn: AVCaptureConnection) {
-        applyLandscapeRight(conn)
+    /// 目标旋转角 = 界面方向基准角 + 用户手动补偿（任意线程可读，不碰 UIKit）
+    private func targetAngle() -> Int {
+        let a = (baseAngle + manualRotation) % 360
+        return a < 0 ? a + 360 : a
+    }
+
+    @available(iOS, deprecated: 17.0)
+    private func legacyOrientation(for angle: Int) -> AVCaptureVideoOrientation {
+        switch angle {
+        case 0: return .portrait
+        case 180: return .portraitUpsideDown
+        case 270: return .landscapeLeft
+        default: return .landscapeRight
+        }
+    }
+
+    /// 把连接旋转到指定角度并读回校验；iOS 17+ 用 videoRotationAngle，
+    /// 旧系统或新 API 拒绝该角度时退回 videoOrientation。
+    @discardableResult
+    private func applyRotation(_ conn: AVCaptureConnection, angle: Int, isPreview: Bool) -> Bool {
+        var ok = false
+
+        if #available(iOS 17.0, *) {
+            if conn.isVideoRotationAngleSupported(Double(angle)) {
+                conn.videoRotationAngle = Double(angle)
+                ok = abs(conn.videoRotationAngle - Double(angle)) < 0.5
+            }
+        }
+
+        if !ok, conn.isVideoOrientationSupported {
+            conn.videoOrientation = legacyOrientation(for: angle)
+            ok = true
+        }
+
+        if isPreview {
+            DispatchQueue.main.async {
+                self.appliedRotation = angle
+                self.rotationOK = ok
+            }
+        }
+        return ok
+    }
+
+    /// 应用到采集连接（录像 + 视频数据）。必须在 sessionQueue 调用。
+    private func applyCaptureRotation(_ angle: Int) {
+        if let conn = movieOutput.connection(with: .video) {
+            _ = applyRotation(conn, angle: angle, isPreview: false)
+        }
+        if let conn = videoDataOutput.connection(with: .video) {
+            _ = applyRotation(conn, angle: angle, isPreview: false)
+        }
+    }
+
+    /// 重新计算并应用方向：预览层在主线程，采集连接在 session 队列。
+    /// 切换 activeFormat、重建连接、系统旋转后都必须调用一次，否则连接旋转会被重置。
+    func refreshOrientation() {
+        let work = {
+            self.updateBaseAngle()
+            let angle = self.targetAngle()
+            if let conn = self.previewConnection {
+                _ = self.applyRotation(conn, angle: angle, isPreview: true)
+            }
+            self.sessionQueue.async { self.applyCaptureRotation(angle) }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    /// 预览层连接就绪时由 UI 传入
+    func attachPreviewConnection(_ conn: AVCaptureConnection) {
+        previewConnection = conn
+        _ = applyRotation(conn, angle: targetAngle(), isPreview: true)
+    }
+
+    /// 手动旋转 +90°（循环）：机身安装方向与界面方向不一致时补偿
+    func cycleManualRotation() {
+        let next = (manualRotation + 90) % 360
+        manualRotation = next
+        UserDefaults.standard.set(next, forKey: "manual_rotation")
+        refreshOrientation()
+    }
+
+    /// 监听系统旋转，方向变化时重新应用
+    func startOrientationObserver() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshOrientation()
+        }
     }
 
     private func maxFrameRate(of format: AVCaptureDevice.Format) -> Double {
@@ -247,6 +373,8 @@ final class SyncCameraManager: NSObject, ObservableObject {
             device.activeVideoMaxFrameDuration = duration
             device.unlockForConfiguration()
             DispatchQueue.main.async { self.configuredFPS = fps }
+            // 切格式会重建连接，旋转属性要重新应用
+            refreshOrientation()
         } catch {
             report("设置高帧率失败：\(error.localizedDescription)")
         }
@@ -400,6 +528,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
             device.activeVideoMaxFrameDuration = duration
             device.unlockForConfiguration()
             DispatchQueue.main.async { self.configuredFPS = fps }
+            refreshOrientation()
             return nil
         } catch {
             return "切换帧率失败：\(error.localizedDescription)"
@@ -703,6 +832,9 @@ final class SyncCameraManager: NSObject, ObservableObject {
                     "configured_fps": self.configuredFPS,
                     "locked": self.isLocked,
                     "recording": self.isRecording,
+                    "rotation": self.appliedRotation,
+                    "rotation_ok": self.rotationOK,
+                    "manual_rotation": self.manualRotation,
                     "params": params
                 ]
                 if let state = state { payload["state"] = state }
@@ -769,6 +901,8 @@ final class SyncCameraManager: NSObject, ObservableObject {
                 try? FileManager.default.removeItem(at: url)
             }
             guard !self.movieOutput.isRecording else { return }
+            // 开拍前确保成片方向正确（连接旋转可能已被重置）
+            self.applyCaptureRotation(self.targetAngle())
             self.movieOutput.startRecording(to: url, recordingDelegate: self)
 
             DispatchQueue.main.async {
