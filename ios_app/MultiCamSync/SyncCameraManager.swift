@@ -52,8 +52,10 @@ final class SyncCameraManager: NSObject, ObservableObject {
 
     /// 界面方向对应的基准角；只在主线程更新，其它线程只读
     private var baseAngle: Int = 90
-    private weak var previewConnection: AVCaptureConnection?
+    /// 持有预览层本身而不是连接：连接会被系统重建，缓存连接会失效
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
     private var orientationObserver: NSObjectProtocol?
+    private var sessionObserver: NSObjectProtocol?
 
     // MARK: - 相机管线
 
@@ -105,6 +107,9 @@ final class SyncCameraManager: NSObject, ObservableObject {
 
     deinit {
         if let observer = orientationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = sessionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
@@ -213,7 +218,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
         if conn.isVideoStabilizationSupported {
             conn.preferredVideoStabilizationMode = .off
         }
-        _ = applyRotation(conn, angle: targetAngle(), isPreview: false)
+        _ = applyRotation(conn, angle: targetAngle())
     }
 
     // MARK: - 画面方向
@@ -253,7 +258,7 @@ final class SyncCameraManager: NSObject, ObservableObject {
     /// 把连接旋转到指定角度并读回校验；iOS 17+ 用 videoRotationAngle，
     /// 旧系统或新 API 拒绝该角度时退回 videoOrientation。
     @discardableResult
-    private func applyRotation(_ conn: AVCaptureConnection, angle: Int, isPreview: Bool) -> Bool {
+    private func applyRotation(_ conn: AVCaptureConnection, angle: Int) -> Bool {
         var ok = false
 
         if #available(iOS 17.0, *) {
@@ -268,11 +273,9 @@ final class SyncCameraManager: NSObject, ObservableObject {
             ok = true
         }
 
-        if isPreview {
-            DispatchQueue.main.async {
-                self.appliedRotation = angle
-                self.rotationOK = ok
-            }
+        DispatchQueue.main.async {
+            self.appliedRotation = angle
+            self.rotationOK = ok
         }
         return ok
     }
@@ -280,10 +283,10 @@ final class SyncCameraManager: NSObject, ObservableObject {
     /// 应用到采集连接（录像 + 视频数据）。必须在 sessionQueue 调用。
     private func applyCaptureRotation(_ angle: Int) {
         if let conn = movieOutput.connection(with: .video) {
-            _ = applyRotation(conn, angle: angle, isPreview: false)
+            _ = applyRotation(conn, angle: angle)
         }
         if let conn = videoDataOutput.connection(with: .video) {
-            _ = applyRotation(conn, angle: angle, isPreview: false)
+            _ = applyRotation(conn, angle: angle)
         }
     }
 
@@ -293,8 +296,9 @@ final class SyncCameraManager: NSObject, ObservableObject {
         let work = {
             self.updateBaseAngle()
             let angle = self.targetAngle()
-            if let conn = self.previewConnection {
-                _ = self.applyRotation(conn, angle: angle, isPreview: true)
+            // 每次都从预览层现取连接：权限弹窗期间连接为 nil，缓存连接会永久失效
+            if let conn = self.previewLayer?.connection {
+                _ = self.applyRotation(conn, angle: angle)
             }
             self.sessionQueue.async { self.applyCaptureRotation(angle) }
         }
@@ -305,10 +309,10 @@ final class SyncCameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 预览层连接就绪时由 UI 传入
-    func attachPreviewConnection(_ conn: AVCaptureConnection) {
-        previewConnection = conn
-        _ = applyRotation(conn, angle: targetAngle(), isPreview: true)
+    /// 预览层创建后由 UI 传入（连接要等相机管线跑起来才有，所以这里只记层）
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        refreshOrientation()
     }
 
     /// 手动旋转 +90°（循环）：机身安装方向与界面方向不一致时补偿
@@ -319,12 +323,19 @@ final class SyncCameraManager: NSObject, ObservableObject {
         refreshOrientation()
     }
 
-    /// 监听系统旋转，方向变化时重新应用
+    /// 监听系统旋转与相机管线启动，方向变化 / 连接就绪时重新应用
     func startOrientationObserver() {
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         orientationObserver = NotificationCenter.default.addObserver(
             forName: UIDevice.orientationDidChangeNotification,
             object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshOrientation()
+        }
+        sessionObserver = NotificationCenter.default.addObserver(
+            forName: .AVCaptureSessionDidStartRunning,
+            object: session,
             queue: .main
         ) { [weak self] _ in
             self?.refreshOrientation()
